@@ -21,7 +21,7 @@ from .const import DOMAIN
 from .coordinator import TriadCoordinator, TriadCoordinatorConfig
 from .coordinator import TriadCoordinator as TriadCoordinatorType
 
-PLATFORMS = ["media_player"]
+PLATFORMS = ["media_player", "number", "select", "switch", "button"]
 
 SERVICE_TURN_ON_WITH_SOURCE = "turn_on_with_source"
 SERVICE_SET_PROTOCOL_DEBUG = "set_protocol_debug"
@@ -204,6 +204,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Reload entities automatically when options change
     entry.async_on_unload(entry.add_update_listener(_update_listener))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    coordinator.schedule_dsp_sync(
+        entry.options.get("active_outputs", []),
+        entry.options.get("active_inputs", []),
+    )
 
     # Set up repair issues (Gold requirement)
     await repairs.async_setup_entry(hass, entry)

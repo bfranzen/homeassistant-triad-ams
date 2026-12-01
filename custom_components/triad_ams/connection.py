@@ -19,6 +19,13 @@ from .const import (
     CLEAN_EXCHANGES_TO_SKIP_DRAIN,
     CONNECTION_TIMEOUT,
     DEVICE_COMMAND_DELAY,
+    DSP_DB_MAX,
+    DSP_DB_MAX_WIRE,
+    DSP_DB_MIN,
+    DSP_MAX_VOLUME_MIN,
+    EQ_BAND_COUNT,
+    EQ_BAND_FREQ_BASE_OP,
+    EQ_BAND_GAIN_BASE_OP,
     POST_CONNECT_DELAY,
     VOLUME_STEPS,
 )
@@ -592,3 +599,149 @@ class TriadConnection:
         self._log_protocol(
             "Disconnect output response for %d: %s", output_channel, resp
         )
+
+    # ---- DSP / EQ / Tone / Output / Input Gain commands (FF 55) ----
+
+    @staticmethod
+    def _encode_db_offset(db: float) -> int:
+        """Encode a +/-12.0 dB value in 0.5 dB steps to wire byte 0x00..0x30."""
+        clamped = max(DSP_DB_MIN, min(DSP_DB_MAX, float(db)))
+        return max(0, min(DSP_DB_MAX_WIRE, round((clamped - DSP_DB_MIN) * 2)))
+
+    @staticmethod
+    def _parse_trailing_float(resp: str) -> float | None:
+        """Parse a numeric value after ':' in a Triad ASCII reply."""
+        tail = resp.rsplit(":", 1)[-1].strip()
+        m = re.search(r"[-+]?\d+(?:\.\d+)?", tail)
+        return float(m.group(0)) if m else None
+
+    @staticmethod
+    def _parse_balance(resp: str) -> float | None:
+        """Parse a Balance reply into a signed dB offset (L negative, R positive)."""
+        tail = resp.rsplit(":", 1)[-1].strip()
+        if re.search(r"center", tail, re.IGNORECASE):
+            return 0.0
+        m = re.search(r"\b([LR])\s*([-+]?\d+(?:\.\d+)?)", tail, re.IGNORECASE)
+        if m:
+            val = float(m.group(2))
+            return -val if m.group(1).upper() == "L" else val
+        return TriadConnection._parse_trailing_float(resp)
+
+    async def get_output_band_freq(self, output_channel: int, band: int) -> str | None:
+        """Read 5-band EQ center frequency label for band 1..5 (opcodes 0x20..0x24)."""
+        op = EQ_BAND_FREQ_BASE_OP + max(1, min(EQ_BAND_COUNT, int(band))) - 1
+        cmd = bytearray.fromhex("FF550403") + bytes([op, 0xF5, output_channel - 1])
+        resp = await self._send_command(cmd, expect=r"Band\s+\d+\s+Freq")
+        tail = resp.rsplit(":", 1)[-1].strip()
+        return tail or None
+
+    async def get_output_band_gain(
+        self, output_channel: int, band: int
+    ) -> float | None:
+        """Read 5-band EQ gain in dB for band 1..5 (opcodes 0x25..0x29)."""
+        op = EQ_BAND_GAIN_BASE_OP + max(1, min(EQ_BAND_COUNT, int(band))) - 1
+        cmd = bytearray.fromhex("FF550403") + bytes([op, 0xF5, output_channel - 1])
+        resp = await self._send_command(cmd, expect=r"Band\s+\d+\s+Gain")
+        return self._parse_trailing_float(resp)
+
+    async def set_output_band_gain(
+        self, output_channel: int, band: int, db: float
+    ) -> None:
+        """Set 5-band EQ gain (-12..+12 dB, 0.5 dB step) for band 1..5."""
+        op = EQ_BAND_GAIN_BASE_OP + max(1, min(EQ_BAND_COUNT, int(band))) - 1
+        val = self._encode_db_offset(db)
+        cmd = bytearray.fromhex("FF550403") + bytes([op, output_channel - 1, val])
+        await self._send_command(cmd, expect=r"Band\s+\d+\s+Gain|Set\s+.*")
+
+    async def get_output_bass(self, output_channel: int) -> float | None:
+        """Read Bass gain (-12..+12 dB, opcode 0x2F)."""
+        cmd = bytearray.fromhex("FF5504032FF5") + bytes([output_channel - 1])
+        resp = await self._send_command(cmd, expect=r"Bass")
+        return self._parse_trailing_float(resp)
+
+    async def set_output_bass(self, output_channel: int, db: float) -> None:
+        """Set Bass gain (-12..+12 dB, 0.5 dB step, opcode 0x2F)."""
+        cmd = bytearray.fromhex("FF5504032F") + bytes(
+            [output_channel - 1, self._encode_db_offset(db)]
+        )
+        await self._send_command(cmd, expect=r"Bass|Set\s+.*")
+
+    async def get_output_treble(self, output_channel: int) -> float | None:
+        """Read Treble gain (-12..+12 dB, opcode 0x30)."""
+        cmd = bytearray.fromhex("FF55040330F5") + bytes([output_channel - 1])
+        resp = await self._send_command(cmd, expect=r"Treble")
+        return self._parse_trailing_float(resp)
+
+    async def set_output_treble(self, output_channel: int, db: float) -> None:
+        """Set Treble gain (-12..+12 dB, 0.5 dB step, opcode 0x30)."""
+        cmd = bytearray.fromhex("FF55040330") + bytes(
+            [output_channel - 1, self._encode_db_offset(db)]
+        )
+        await self._send_command(cmd, expect=r"Treble|Set\s+.*")
+
+    async def get_output_balance(self, output_channel: int) -> float | None:
+        """Read Balance (-12..+12 dB, opcode 0x31)."""
+        cmd = bytearray.fromhex("FF55040331F5") + bytes([output_channel - 1])
+        resp = await self._send_command(cmd, expect=r"Balance")
+        return self._parse_balance(resp)
+
+    async def set_output_balance(self, output_channel: int, db: float) -> None:
+        """Set Balance (-12..+12 dB, 0.5 dB step, opcode 0x31)."""
+        cmd = bytearray.fromhex("FF55040331") + bytes(
+            [output_channel - 1, self._encode_db_offset(db)]
+        )
+        await self._send_command(cmd, expect=r"Balance|Set\s+.*")
+
+    async def get_output_loudness(self, output_channel: int) -> bool:
+        """Read Loudness on/off (opcode 0x1A)."""
+        cmd = bytearray.fromhex("FF5504031AF5") + bytes([output_channel - 1])
+        resp = await self._send_command(cmd, expect=r"Loudness")
+        tail = resp.rsplit(":", 1)[-1].strip().lower()
+        return tail in {"on", "1", "true", "enabled"}
+
+    async def set_output_loudness(self, output_channel: int, *, on: bool) -> None:
+        """Set Loudness on (0x1A) or off (0x1B)."""
+        header = "FF5503031A" if on else "FF5503031B"
+        cmd = bytearray.fromhex(header) + bytes([output_channel - 1])
+        await self._send_command(cmd, expect=r"Loudness|Set\s+.*")
+
+    async def get_output_stereo_mode(self, output_channel: int) -> str:
+        """Read Output Mode ('Stereo' or 'Mono', opcode 0x10)."""
+        cmd = bytearray.fromhex("FF55040310F5") + bytes([output_channel - 1])
+        resp = await self._send_command(cmd, expect=r"Stereo\s+Mono")
+        tail = resp.rsplit(":", 1)[-1].strip().lower()
+        return "Mono" if "mono" in tail else "Stereo"
+
+    async def set_output_stereo_mode(self, output_channel: int, mode: str) -> None:
+        """Set Output Mode ('Stereo' -> 0x10, 'Mono' -> 0x11)."""
+        header = "FF55030311" if mode.lower() == "mono" else "FF55030310"
+        cmd = bytearray.fromhex(header) + bytes([output_channel - 1])
+        await self._send_command(cmd, expect=r"Stereo|Mono|Set\s+.*")
+
+    async def get_output_max_volume(self, output_channel: int) -> int | None:
+        """Read hardware Max Volume as 1..100 percent (opcode 0x1F)."""
+        cmd = bytearray.fromhex("FF5504031FF5") + bytes([output_channel - 1])
+        resp = await self._send_command(cmd, expect=r"Max\s+Volume")
+        db = self._parse_trailing_float(resp)
+        if db is None:
+            return None
+        return step_for_db(db)
+
+    async def set_output_max_volume(self, output_channel: int, percent: int) -> None:
+        """Set hardware Max Volume 1..100 percent (opcode 0x1F)."""
+        step = max(DSP_MAX_VOLUME_MIN, min(VOLUME_STEPS, round(float(percent))))
+        cmd = bytearray.fromhex("FF5504031F") + bytes([output_channel - 1, step])
+        await self._send_command(cmd, expect=r"Max\s+Volume|Set\s+.*")
+
+    async def get_input_gain(self, input_channel: int) -> float | None:
+        """Read per-input gain (-12..+12 dB, group 0x02 opcode 0x04)."""
+        cmd = bytearray.fromhex("FF55040204F5") + bytes([input_channel - 1])
+        resp = await self._send_command(cmd, expect=r"input\s+gain")
+        return self._parse_trailing_float(resp)
+
+    async def set_input_gain(self, input_channel: int, db: float) -> None:
+        """Set per-input gain (-12..+12 dB, 0.5 dB step, group 0x02 opcode 0x04)."""
+        cmd = bytearray.fromhex("FF55040204") + bytes(
+            [input_channel - 1, self._encode_db_offset(db)]
+        )
+        await self._send_command(cmd, expect=r"input\s+gain|Set\s+.*")
