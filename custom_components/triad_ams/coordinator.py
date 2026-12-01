@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -21,13 +22,35 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
+    from homeassistant.config_entries import ConfigEntry
+    from homeassistant.core import HomeAssistant
+
     from .models import TriadAmsOutput
 
 from .connection import TriadConnection
-from .const import CONNECTION_TIMEOUT, NETWORK_EXCEPTIONS, SHUTDOWN_TIMEOUT
+from .const import (
+    CONNECTION_TIMEOUT,
+    DSP_MAX_VOLUME_MIN,
+    DSP_STARTUP_SYNC_DELAY,
+    EQ_BAND_COUNT,
+    NETWORK_EXCEPTIONS,
+    SHUTDOWN_TIMEOUT,
+    VOLUME_STEPS,
+)
 from .exceptions import TransientDeviceError
 
 _LOGGER = logging.getLogger(__name__)
+
+_OUTPUT_DSP_READERS: tuple[
+    tuple[str, Callable[[TriadConnection, int], Awaitable[Any]]], ...
+] = (
+    ("bass", lambda c, o: c.get_output_bass(o)),
+    ("treble", lambda c, o: c.get_output_treble(o)),
+    ("balance", lambda c, o: c.get_output_balance(o)),
+    ("loudness", lambda c, o: c.get_output_loudness(o)),
+    ("mode", lambda c, o: c.get_output_stereo_mode(o)),
+    ("max_volume", lambda c, o: c.get_output_max_volume(o)),
+)
 
 
 @dataclass
@@ -95,6 +118,11 @@ class TriadCoordinator:
         )
         # Track input link unsubscribe functions for cleanup
         self._input_link_unsubs: list[Callable[[], None]] = []
+        # In-memory DSP state cache populated by a single non-blocking startup sync
+        # and updated on every write. Keys: ("out", ch, param) or ("in", ch, "gain").
+        self._dsp_state: dict[tuple[Any, ...], Any] = {}
+        self._dsp_listeners: dict[tuple[Any, ...], list[Callable[[], None]]] = {}
+        self._dsp_sync_task: asyncio.Task | None = None
 
     @property
     def input_link_unsubs(self) -> list[Callable[[], None]]:
@@ -185,6 +213,11 @@ class TriadCoordinator:
             with contextlib.suppress(asyncio.CancelledError, TimeoutError):
                 await asyncio.wait_for(self._worker, timeout=SHUTDOWN_TIMEOUT)
             self._worker = None
+        if self._dsp_sync_task is not None:
+            self._dsp_sync_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(self._dsp_sync_task, timeout=SHUTDOWN_TIMEOUT)
+            self._dsp_sync_task = None
         if self._poll_task is not None:
             self._poll_task.cancel()
             # Wait for polling task to finish, but with a timeout to avoid hanging
@@ -435,3 +468,189 @@ class TriadCoordinator:
         """
         zone_raw = (output - 1) // 8 + 1
         return max(1, min(zone_raw, 3))
+
+    # ---- DSP state cache, listeners, and non-blocking startup sync ----
+
+    def get_dsp_value(self, key: tuple[Any, ...], default: Any = None) -> Any:
+        """Return a cached DSP value without blocking."""
+        return self._dsp_state.get(key, default)
+
+    def add_dsp_listener(
+        self, key: tuple[Any, ...], cb: Callable[[], None]
+    ) -> Callable[[], None]:
+        """Subscribe to updates for a single DSP cache key."""
+        listeners = self._dsp_listeners.setdefault(key, [])
+        listeners.append(cb)
+
+        def _unsub() -> None:
+            bucket = self._dsp_listeners.get(key)
+            if bucket is None:
+                return
+            with contextlib.suppress(ValueError):
+                bucket.remove(cb)
+            if not bucket:
+                self._dsp_listeners.pop(key, None)
+
+        return _unsub
+
+    def _set_dsp_value(self, key: tuple[Any, ...], value: Any) -> None:
+        """Store a DSP cache value and notify only listeners for that key."""
+        self._dsp_state[key] = value
+        self._notify_dsp_key(key)
+
+    def _notify_dsp_key(self, key: tuple[Any, ...]) -> None:
+        """Notify registered listeners for a specific DSP cache key."""
+        for cb in list(self._dsp_listeners.get(key, ())):
+            try:
+                cb()
+            except Exception:
+                _LOGGER.exception("Error in Triad DSP listener for %s", key)
+
+    def schedule_dsp_sync(
+        self,
+        active_outputs: list[int],
+        active_inputs: list[int],
+        *,
+        hass: HomeAssistant | None = None,
+        entry: ConfigEntry | None = None,
+    ) -> None:
+        """Schedule a non-blocking pass to populate live DSP state after startup."""
+        if (not active_outputs and not active_inputs) or not self._available:
+            return
+        if self._dsp_sync_task and not self._dsp_sync_task.done():
+            self._dsp_sync_task.cancel()
+        coro = self._sync_dsp_background(list(active_outputs), list(active_inputs))
+        if (
+            entry is not None
+            and hass is not None
+            and hasattr(entry, "async_create_background_task")
+        ):
+            self._dsp_sync_task = entry.async_create_background_task(
+                hass, coro, name="triad_dsp_sync"
+            )
+        else:
+            self._dsp_sync_task = asyncio.create_task(coro, name="triad_dsp_sync")
+
+    def cancel_dsp_sync(self) -> None:
+        """Cancel any in-flight background DSP sync task."""
+        if self._dsp_sync_task and not self._dsp_sync_task.done():
+            self._dsp_sync_task.cancel()
+        self._dsp_sync_task = None
+
+    async def _sync_output_dsp(self, out: int) -> bool:
+        """Read initial EQ and DSP settings for one output; False if amp unavailable."""
+        for band in range(1, EQ_BAND_COUNT + 1):
+            if not self._available:
+                return False
+            with contextlib.suppress(TransientDeviceError):
+                freq = await self._execute(
+                    lambda c, o=out, b=band: c.get_output_band_freq(o, b)
+                )
+                if freq:
+                    self._set_dsp_value(("out", out, f"band_{band}_freq"), freq)
+            if not self._available:
+                return False
+            with contextlib.suppress(TransientDeviceError):
+                gain = await self._execute(
+                    lambda c, o=out, b=band: c.get_output_band_gain(o, b)
+                )
+                if gain is not None:
+                    self._set_dsp_value(("out", out, f"band_{band}_gain"), gain)
+        for name, reader in _OUTPUT_DSP_READERS:
+            if not self._available:
+                return False
+            with contextlib.suppress(TransientDeviceError):
+                val = await self._execute(lambda c, r=reader: r(c, out))
+                if val is not None:
+                    self._set_dsp_value(("out", out, name), val)
+        return True
+
+    async def _sync_dsp_background(
+        self, active_outputs: list[int], active_inputs: list[int]
+    ) -> None:
+        """Read initial DSP settings in the background, stopping on first OSError."""
+        try:
+            await asyncio.sleep(DSP_STARTUP_SYNC_DELAY)
+            if not self._available:
+                return
+            for out in sorted(active_outputs):
+                if not await self._sync_output_dsp(out):
+                    return
+
+            for inp in sorted(active_inputs):
+                if not self._available:
+                    return
+                with contextlib.suppress(TransientDeviceError):
+                    gain = await self._execute(lambda c, i=inp: c.get_input_gain(i))
+                    if gain is not None:
+                        self._set_dsp_value(("in", inp, "gain"), gain)
+        except (OSError, TimeoutError) as exc:
+            _LOGGER.debug(
+                "Stopping Triad background DSP sync after transport error: %s", exc
+            )
+        except Exception:
+            _LOGGER.exception("Unexpected error during Triad background DSP sync")
+
+    async def set_output_band_gain(
+        self, output_channel: int, band: int, db: float
+    ) -> None:
+        """Set 5-band EQ gain and update DSP cache."""
+        await self._execute(lambda c: c.set_output_band_gain(output_channel, band, db))
+        self._set_dsp_value(("out", output_channel, f"band_{band}_gain"), float(db))
+
+    async def set_output_bass(self, output_channel: int, db: float) -> None:
+        """Set Bass gain and update DSP cache."""
+        await self._execute(lambda c: c.set_output_bass(output_channel, db))
+        self._set_dsp_value(("out", output_channel, "bass"), float(db))
+
+    async def set_output_treble(self, output_channel: int, db: float) -> None:
+        """Set Treble gain and update DSP cache."""
+        await self._execute(lambda c: c.set_output_treble(output_channel, db))
+        self._set_dsp_value(("out", output_channel, "treble"), float(db))
+
+    async def set_output_balance(self, output_channel: int, db: float) -> None:
+        """Set Balance and update DSP cache."""
+        await self._execute(lambda c: c.set_output_balance(output_channel, db))
+        self._set_dsp_value(("out", output_channel, "balance"), float(db))
+
+    async def set_output_loudness(self, output_channel: int, *, on: bool) -> None:
+        """Set Loudness and update DSP cache."""
+        await self._execute(lambda c: c.set_output_loudness(output_channel, on=on))
+        self._set_dsp_value(("out", output_channel, "loudness"), bool(on))
+
+    async def set_output_stereo_mode(self, output_channel: int, mode: str) -> None:
+        """Set Output Mode ('stereo' or 'mono') and update DSP cache."""
+        normalized = "mono" if mode.lower() == "mono" else "stereo"
+        await self._execute(
+            lambda c: c.set_output_stereo_mode(output_channel, normalized)
+        )
+        self._set_dsp_value(("out", output_channel, "mode"), normalized)
+
+    async def set_output_max_volume(self, output_channel: int, percent: float) -> None:
+        """Set hardware Max Volume (1..100%) and update DSP cache."""
+        num = float(percent)
+        if not math.isfinite(num):
+            msg = f"Expected a finite max volume percentage, got {percent!r}"
+            raise ValueError(msg)
+        clamped = max(DSP_MAX_VOLUME_MIN, min(VOLUME_STEPS, round(num)))
+        await self._execute(lambda c: c.set_output_max_volume(output_channel, clamped))
+        self._set_dsp_value(("out", output_channel, "max_volume"), clamped)
+
+    async def set_input_gain(self, input_channel: int, db: float) -> None:
+        """Set per-input gain (-12..+12 dB) and update DSP cache."""
+        await self._execute(lambda c: c.set_input_gain(input_channel, db))
+        self._set_dsp_value(("in", input_channel, "gain"), float(db))
+
+    async def reset_output_eq(self, output_channel: int) -> None:
+        """Reset all 5 EQ bands, Bass, Treble, and Balance to 0.0 dB."""
+        for band in range(1, EQ_BAND_COUNT + 1):
+            await self._execute(
+                lambda c, b=band: c.set_output_band_gain(output_channel, b, 0.0)
+            )
+            self._set_dsp_value(("out", output_channel, f"band_{band}_gain"), 0.0)
+        await self._execute(lambda c: c.set_output_bass(output_channel, 0.0))
+        self._set_dsp_value(("out", output_channel, "bass"), 0.0)
+        await self._execute(lambda c: c.set_output_treble(output_channel, 0.0))
+        self._set_dsp_value(("out", output_channel, "treble"), 0.0)
+        await self._execute(lambda c: c.set_output_balance(output_channel, 0.0))
+        self._set_dsp_value(("out", output_channel, "balance"), 0.0)
