@@ -448,6 +448,53 @@ class TestTriadCoordinatorPolling:
         assert output.refresh_and_notify.call_count >= 1
         await coordinator.stop()
 
+    @pytest.mark.asyncio
+    async def test_request_refresh_all_wakes_immediately(
+        self, coordinator: TriadCoordinator
+    ) -> None:
+        """Test that request_refresh_all wakes the poll loop and refreshes all outputs."""
+        order: list[int] = []
+        output3 = MagicMock(spec=TriadAmsOutput)
+        output3.number = 3
+        output3.has_source = False
+        output3.refresh_and_notify = create_async_mock_method(
+            side_effect=lambda: order.append(3)
+        )
+
+        output1 = MagicMock(spec=TriadAmsOutput)
+        output1.number = 1
+        output1.has_source = False
+        output1.refresh_and_notify = create_async_mock_method(
+            side_effect=lambda: order.append(1)
+        )
+
+        coordinator.register_output(output3)
+        coordinator.register_output(output1)
+
+        # Long poll interval ensures only the wake-up can trigger the full sweep.
+        coordinator._poll_interval = 60.0
+        await coordinator.start()
+        # Allow the initial single-output poll to complete and enter sleep.
+        await asyncio.sleep(0.03)
+        order.clear()
+        output1.refresh_and_notify.reset_mock()
+        output3.refresh_and_notify.reset_mock()
+
+        coordinator.request_refresh_all()
+        await asyncio.sleep(0.05)
+
+        assert order == [1, 3]
+        assert output1.refresh_and_notify.call_count == 1
+        assert output3.refresh_and_notify.call_count == 1
+
+        # A second immediate request within the cooldown is suppressed.
+        coordinator.request_refresh_all()
+        await asyncio.sleep(0.03)
+        assert output1.refresh_and_notify.call_count == 1
+        assert output3.refresh_and_notify.call_count == 1
+
+        await coordinator.stop()
+
 
 class TestTriadCoordinatorZoneManagement:
     """Test zone management."""

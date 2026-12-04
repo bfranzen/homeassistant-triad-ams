@@ -30,9 +30,11 @@ if TYPE_CHECKING:
 from .connection import TriadConnection
 from .const import (
     CONNECTION_TIMEOUT,
+    DEFAULT_POLL_INTERVAL,
     DSP_MAX_VOLUME_MIN,
     DSP_STARTUP_SYNC_DELAY,
     EQ_BAND_COUNT,
+    FULL_REFRESH_COOLDOWN,
     NETWORK_EXCEPTIONS,
     SHUTDOWN_TIMEOUT,
     VOLUME_STEPS,
@@ -67,7 +69,7 @@ class TriadCoordinatorConfig:
     port: int
     input_count: int
     min_send_interval: float = 0.15
-    poll_interval: float = 30.0
+    poll_interval: float = DEFAULT_POLL_INTERVAL
     protocol_debug: bool = False
 
 
@@ -106,6 +108,9 @@ class TriadCoordinator:
         # Weak set of outputs to poll; avoids retaining entities
         self._outputs: weakref.WeakSet[TriadAmsOutput] = weakref.WeakSet()
         self._poll_index: int = 0
+        self._poll_wake: asyncio.Event = asyncio.Event()
+        self._refresh_all_requested: bool = False
+        self._last_full_refresh: float = float("-inf")
         # Track active outputs per zone (zone -> set of output numbers)
         # Zones are 1-based and mapped in groups of 8 outputs (clamped 1..3).
         self._zone_active_outputs: dict[int, set[int]] = {1: set(), 2: set(), 3: set()}
@@ -345,6 +350,18 @@ class TriadCoordinator:
         """Register an output for lightweight rolling polling."""
         self._outputs.add(output)
 
+    def request_refresh_all(self) -> None:
+        """
+        Request an immediate debounced refresh of all registered outputs.
+
+        Called when a linked upstream media player changes playback state or
+        routing (e.g., another controller such as Control4 adding/removing a
+        room) so external matrix changes surface promptly without waiting for
+        a full rolling-poll rotation.
+        """
+        self._refresh_all_requested = True
+        self._poll_wake.set()
+
     async def _ensure_connection(self) -> None:
         """Ensure connection is established and update availability state."""
         was_available = self._available
@@ -421,55 +438,83 @@ class TriadCoordinator:
             finally:
                 self._queue.task_done()
 
+    async def _poll_output(self, target: TriadAmsOutput) -> None:
+        """Refresh a single output and reconcile its trigger zone."""
+        try:
+            await target.refresh_and_notify()
+            # After refreshing the output, reconcile the coordinator's
+            # zone active sets with the polled device state. This ensures
+            # that external changes (or other controllers) are reflected
+            # and that trigger zone commands are sent when zones move
+            # between empty and non-empty.
+            try:
+                zone = self._zone_for_output(target.number)
+                active = self._zone_active_outputs.setdefault(zone, set())
+                if target.has_source:
+                    was_empty = len(active) == 0
+                    if target.number not in active:
+                        active.add(target.number)
+                        if was_empty and len(active) == 1:
+                            await self.set_trigger_zone(zone=zone, on=True)
+                elif target.number in active:
+                    active.discard(target.number)
+                    if len(active) == 0:
+                        await self.set_trigger_zone(zone=zone, on=False)
+            except (OSError, ValueError, KeyError, AttributeError):
+                # Catch specific exceptions to prevent one error from breaking
+                # polling. This is a debug-level handler where we want to
+                # continue polling
+                _LOGGER.debug("Failed to reconcile zone sets after refresh")
+        except asyncio.CancelledError:
+            # Task was cancelled during refresh, propagate immediately
+            raise
+        except (OSError, TimeoutError, ValueError, KeyError) as e:
+            # Catch specific exceptions to prevent one error from breaking
+            # polling. This is a debug-level handler where we want to continue
+            _LOGGER.debug("Rolling poll refresh failed for output: %s", e)
+        except Exception:  # noqa: BLE001
+            # Catch any other exceptions (e.g., from test mocks) to prevent
+            # polling from breaking. This is a debug-level handler.
+            _LOGGER.debug("Rolling poll refresh failed for output")
+
+    async def _wait_for_poll_interval(self) -> None:
+        """Sleep until the next poll tick or an immediate refresh wake-up."""
+        if self._refresh_all_requested:
+            return
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(
+                self._poll_wake.wait(), timeout=self._poll_interval
+            )
+
     async def _run_poll(self) -> None:
         """Round-robin poll: refresh one output every poll interval."""
         try:
             while True:
-                outputs = [o for o in list(self._outputs) if o is not None]
+                outputs = sorted(
+                    (o for o in list(self._outputs) if o is not None),
+                    key=lambda o: o.number,
+                )
                 if not outputs:
-                    await asyncio.sleep(self._poll_interval)
+                    self._poll_wake.clear()
+                    self._refresh_all_requested = False
+                    await self._wait_for_poll_interval()
+                    continue
+                if self._refresh_all_requested:
+                    self._poll_wake.clear()
+                    self._refresh_all_requested = False
+                    now = asyncio.get_running_loop().time()
+                    if now - self._last_full_refresh >= FULL_REFRESH_COOLDOWN:
+                        self._last_full_refresh = now
+                        for target in outputs:
+                            await self._poll_output(target)
+                    await self._wait_for_poll_interval()
                     continue
                 # Choose next output in a stable order
                 self._poll_index = self._poll_index % len(outputs)
                 target = outputs[self._poll_index]
                 self._poll_index += 1
-                try:
-                    await target.refresh_and_notify()
-                    # After refreshing the output, reconcile the coordinator's
-                    # zone active sets with the polled device state. This ensures
-                    # that external changes (or other controllers) are reflected
-                    # and that trigger zone commands are sent when zones move
-                    # between empty and non-empty.
-                    try:
-                        zone = self._zone_for_output(target.number)
-                        active = self._zone_active_outputs.setdefault(zone, set())
-                        if target.has_source:
-                            was_empty = len(active) == 0
-                            if target.number not in active:
-                                active.add(target.number)
-                                if was_empty and len(active) == 1:
-                                    await self.set_trigger_zone(zone=zone, on=True)
-                        elif target.number in active:
-                            active.discard(target.number)
-                            if len(active) == 0:
-                                await self.set_trigger_zone(zone=zone, on=False)
-                    except (OSError, ValueError, KeyError, AttributeError):
-                        # Catch specific exceptions to prevent one error from breaking
-                        # polling. This is a debug-level handler where we want to
-                        # continue polling
-                        _LOGGER.debug("Failed to reconcile zone sets after refresh")
-                except asyncio.CancelledError:
-                    # Task was cancelled during refresh, propagate immediately
-                    raise
-                except (OSError, TimeoutError, ValueError, KeyError) as e:
-                    # Catch specific exceptions to prevent one error from breaking
-                    # polling. This is a debug-level handler where we want to continue
-                    _LOGGER.debug("Rolling poll refresh failed for output: %s", e)
-                except Exception:  # noqa: BLE001
-                    # Catch any other exceptions (e.g., from test mocks) to prevent
-                    # polling from breaking. This is a debug-level handler.
-                    _LOGGER.debug("Rolling poll refresh failed for output")
-                await asyncio.sleep(self._poll_interval)
+                await self._poll_output(target)
+                await self._wait_for_poll_interval()
         except asyncio.CancelledError:
             # Task was cancelled, exit cleanly
             _LOGGER.debug("Polling task cancelled")

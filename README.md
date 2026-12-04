@@ -107,7 +107,7 @@ Limitations
 -----------
 - Only the Triad AMS 8x8 model has been confirmed with real hardware; the 16x16 and 24x24 are supported in code but untested.
 - No automatic discovery — enter host/port manually.
-- The device emits no state push; the integration reads state on demand and around actions.
+- The device emits no state push; the integration refreshes one active output every 2 seconds in a rolling poll and triggers an immediate debounced sweep across outputs when a linked upstream source changes playback state or routed rooms.
 
 Troubleshooting
 ---------------

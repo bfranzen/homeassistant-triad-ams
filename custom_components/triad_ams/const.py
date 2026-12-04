@@ -20,6 +20,8 @@ DSP_STARTUP_SYNC_DELAY = 1.5  # Seconds before initial background DSP read
 # Connection and timeout constants
 CONNECTION_TIMEOUT = 5.0  # Timeout for connection operations (seconds)
 SHUTDOWN_TIMEOUT = 1.0  # Timeout for graceful shutdown of workers (seconds)
+DEFAULT_POLL_INTERVAL = 2.0  # Seconds between rolling single-output polls
+FULL_REFRESH_COOLDOWN = 2.0  # Minimum seconds between triggered full sweeps
 DEVICE_COMMAND_DELAY = 0.1  # Delay between command send and response read (seconds)
 POST_CONNECT_DELAY = 0.2  # Delay after establishing connection (seconds)
 # Max wait for the optional firmware version reply (seconds). A live AMS-8 on

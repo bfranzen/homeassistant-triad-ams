@@ -119,12 +119,34 @@ def _update_input_name_from_state(
                 entity.async_write_ha_state()
 
 
+def _should_refresh_for_linked_event(event: Any) -> bool:
+    """Return True when a linked source change indicates routing/playback shifted."""
+    data = getattr(event, "data", None)
+    if not isinstance(data, Mapping):
+        return False
+    old_state = data.get("old_state")
+    new_state = data.get("new_state")
+    if new_state is None:
+        return False
+    if old_state is None:
+        return True
+    if getattr(old_state, "state", None) != getattr(new_state, "state", None):
+        return True
+    old_attrs = getattr(old_state, "attributes", None) or {}
+    new_attrs = getattr(new_state, "attributes", None) or {}
+    return any(
+        old_attrs.get(attr) != new_attrs.get(attr)
+        for attr in ("routed_rooms", "group_members")
+    )
+
+
 @callback
 def _create_input_link_handler(
     hass: HomeAssistant,
     config: InputLinkConfig,
     *,
     state_getter: Callable[[HomeAssistant, str], State | None] | None = None,
+    on_routing_change: Callable[[], None] | None = None,
 ) -> Any:
     """Create callback handler for input link state changes."""
 
@@ -155,6 +177,8 @@ def _create_input_link_handler(
             config,
             state_getter=state_getter,
         )
+        if on_routing_change is not None and _should_refresh_for_linked_event(event):
+            on_routing_change()
 
     return _handle_input_link_state_change
 
@@ -171,7 +195,17 @@ def _setup_input_link_subscriptions(
     if not linked_entity_ids:
         return
 
-    handler = _create_input_link_handler(hass, config, state_getter=state_getter)
+    on_routing_change = (
+        coordinator.request_refresh_all
+        if isinstance(coordinator, TriadCoordinator)
+        else None
+    )
+    handler = _create_input_link_handler(
+        hass,
+        config,
+        state_getter=state_getter,
+        on_routing_change=on_routing_change,
+    )
     unsub = async_track_state_change_event(hass, linked_entity_ids, handler)
 
     # Store unsubscribe function to clean up on unload
